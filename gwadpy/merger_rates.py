@@ -285,6 +285,7 @@ class ModelI(MergerRateModel):
             self._lz_min         = cached['lz_min']
             self._lz_step        = cached['lz_step']
             self._R_eff_grid     = cached.get('R_eff_grid')
+            self._R_eta_grid     = cached.get('R_eta_grid')
             self._R_eff_lMc_min  = cached.get('R_eff_lMc_min', 5.0)
             self._R_eff_lMc_step = cached.get('R_eff_lMc_step', 8.0/299.0)
             self._R_eff_n_Mc     = cached.get('R_eff_n_Mc', 300)
@@ -329,6 +330,7 @@ class ModelI(MergerRateModel):
         self._lz_min    = float(z_min);  self._lz_step  = float(lz_step)
         self.interpolator = interp
         self._R_eff_grid = None  # built lazily on first _gwad_density call
+        self._R_eta_grid = None
         ModelI._grid_cache[self.params_key] = {
             'interp':   interp,
             'grid':     self._grid_data,
@@ -338,8 +340,13 @@ class ModelI(MergerRateModel):
         }
 
     def _ensure_R_eff(self):
-        """Build and cache the η-integrated rate table R_eff(Mc, z) if not done yet."""
-        if self._R_eff_grid is not None:
+        """
+        Build and cache the rate table, resolved in η, if not done yet.
+
+        Stores R_eta[k, i, j] = w_k K(η_k) R(m1(Mc_i, η_k), m2(Mc_i, η_k), z_j)
+        and R_eff = Σ_k R_eta.
+        """
+        if self._R_eta_grid is not None:
             return
         # Lazy import to avoid circular dependency (gwad imports merger_rates)
         from .gwad import (_ETA_GWAD, _KERN_GWAD, _M1C_GWAD, _M2C_GWAD,
@@ -373,20 +380,22 @@ class ModelI(MergerRateModel):
                                self._lz_min,  self._lz_step
                                ).reshape(n_Mc_pts, n_eta, n_z)
 
-        # Integrate over eta: R_eff[i, j] = sum_k rate[i,k,j] * kernel[k] * w_eta[k]
         W = (_KERN_GWAD * _W_ETA_GWAD).astype(np.float64)
-        R_eff = np.einsum('iej,e->ij', rate, W)   # (n_Mc_pts, n_z)
+        R_eta = np.ascontiguousarray(
+            np.transpose(rate * W[None, :, None], (1, 0, 2)))  # (n_eta, n_Mc, n_z)
+        R_eff = R_eta.sum(axis=0)                              # (n_Mc, n_z)
 
         self._R_eff_grid     = R_eff
+        self._R_eta_grid     = R_eta
         self._R_eff_lMc_min  = lMc_min
         self._R_eff_lMc_step = lMc_step
         self._R_eff_n_Mc     = n_Mc_pts
 
-        # Update the in-process cache so subsequent ModelI instances skip the build
-        cached = ModelI._grid_cache.get(self.params_key, {})
-        cached.update(R_eff_grid=R_eff, R_eff_lMc_min=lMc_min,
+        cache = type(self)._grid_cache
+        cached = cache.get(self.params_key, {})
+        cached.update(R_eff_grid=R_eff, R_eta_grid=R_eta, R_eff_lMc_min=lMc_min,
                       R_eff_lMc_step=lMc_step, R_eff_n_Mc=n_Mc_pts)
-        ModelI._grid_cache[self.params_key] = cached
+        cache[self.params_key] = cached
 
     def R_eff_eval(self, Mc_2d, Z_1d):
         """
@@ -415,6 +424,73 @@ class ModelI(MergerRateModel):
         j    = np.arange(Mc_2d.shape[1])[None, :]   # (1, n_z)
         return (self._R_eff_grid[idx, j] * (1.0 - t) +
                 self._R_eff_grid[idx + 1, j] * t)
+
+    def R_eta_eval(self, Mc_2d, Z_1d):
+        """
+        Like R_eff_eval but resolved in η; returns an (n_A, n_z, n_eta) array
+        of quadrature summands, so that R_eta_eval(...).sum(-1) == R_eff_eval(...).
+        """
+        flat, t = self.R_eta_mc_weights(Mc_2d)
+        n_eta = self._R_eta_grid.shape[0]
+        out   = np.empty(np.shape(Mc_2d) + (n_eta,))
+        for k in range(n_eta):
+            out[..., k] = self.R_eta_slice(k, flat, t)
+        return out
+
+    def __getstate__(self):
+        """
+        Keep the lookup tables out of the pickle; they are rebuilt from the
+        class-level cache or the on-disk rate grid in __setstate__.
+        """
+        st = self.__dict__.copy()
+        for k in ('_grid_data', '_R_eff_grid', '_R_eta_grid', 'interpolator'):
+            st.pop(k, None)
+        return st
+
+    def __setstate__(self, st):
+        self.__dict__.update(st)
+        cached = type(self)._grid_cache.get(getattr(self, 'params_key', None))
+        if isinstance(cached, dict) and 'grid' in cached:
+            self.interpolator = cached['interp']
+            self._grid_data   = cached['grid']
+            self._R_eff_grid  = cached.get('R_eff_grid')
+            self._R_eta_grid  = cached.get('R_eta_grid')
+        else:
+            import os as _os
+            fname = (f"rate_grid_a{self.a}_b{self.b}_sig{self.sigma}"
+                     f"_pbh{self.pbh}.npy")
+            if not _os.path.exists(_os.path.join(_os.getcwd(), '.cache', fname)):
+                raise RuntimeError(
+                    f"ModelI unpickled in a process with no rate-grid cache and "
+                    f"no {fname} on disk; refusing to rebuild it per worker.")
+            self._load_or_build_grid()
+
+    def R_eta_mc_weights(self, Mc_2d):
+        """
+        (flat, t) for linear interpolation of the R_eta table in log10 Mc,
+        shared by all η slices.
+        """
+        self._ensure_R_eff()
+        lMc  = np.log10(np.clip(Mc_2d, 10.0**self._R_eff_lMc_min, 1e13))
+        fidx = (lMc - self._R_eff_lMc_min) / self._R_eff_lMc_step
+        np.clip(fidx, 0.0, float(self._R_eff_n_Mc) - 1.0001, out=fidx)
+        idx  = fidx.astype(np.intp)
+        n_z  = self._R_eta_grid.shape[2]
+        flat = idx * n_z + np.arange(Mc_2d.shape[1], dtype=np.intp)[None, :]
+        return flat, fidx - idx
+
+    def R_eta_slice(self, k, flat, t, out=None):
+        """R_eta at η index k on the Mc weights from R_eta_mc_weights."""
+        g   = self._R_eta_grid[k].reshape(-1)
+        n_z = self._R_eta_grid.shape[2]
+        lo  = np.take(g, flat)
+        hi  = np.take(g, flat + n_z)
+        if out is None:
+            out = np.empty_like(lo)
+        np.subtract(hi, lo, out=out)
+        np.multiply(out, t, out=out)
+        np.add(out, lo, out=out)
+        return out
 
     def __call__(self, m1, m2, z):
         if NUMBA_AVAILABLE:
@@ -477,6 +553,7 @@ class ModelISC(ModelI):
             self._lz_min         = cached['lz_min']
             self._lz_step        = cached['lz_step']
             self._R_eff_grid     = cached.get('R_eff_grid')
+            self._R_eta_grid     = cached.get('R_eta_grid')
             self._R_eff_lMc_min  = cached.get('R_eff_lMc_min', 5.0)
             self._R_eff_lMc_step = cached.get('R_eff_lMc_step', 8.0/299.0)
             self._R_eff_n_Mc     = cached.get('R_eff_n_Mc', 300)
@@ -522,6 +599,7 @@ class ModelISC(ModelI):
         self._lz_min    = float(z_min);  self._lz_step  = float(lz_step)
         self.interpolator = interp
         self._R_eff_grid = None
+        self._R_eta_grid = None
         ModelISC._grid_cache[self.params_key] = {
             'interp':   interp,
             'grid':     self._grid_data,
@@ -530,39 +608,3 @@ class ModelISC(ModelI):
             'lz_min':   self._lz_min,   'lz_step':  self._lz_step,
         }
 
-    def _ensure_R_eff(self):
-        """Same as ModelI._ensure_R_eff but updates ModelISC._grid_cache."""
-        if self._R_eff_grid is not None:
-            return
-        from .gwad import (_ETA_GWAD, _KERN_GWAD, _M1C_GWAD, _M2C_GWAD,
-                           _W_ETA_GWAD, _LOGZ_GWAD, _Z_GWAD)
-        n_Mc_pts = 300
-        lMc_min, lMc_max = 5.0, 13.0
-        lMc_step = (lMc_max - lMc_min) / (n_Mc_pts - 1)
-        Mc_v = 10.0 ** np.linspace(lMc_min, lMc_max, n_Mc_pts)
-        n_eta = len(_ETA_GWAD)
-        n_z   = len(_Z_GWAD)
-        m1_2d = Mc_v[:, None] * _M1C_GWAD[None, :]
-        m2_2d = Mc_v[:, None] * _M2C_GWAD[None, :]
-        m1_flat = np.ascontiguousarray(
-            np.broadcast_to(m1_2d[:, :, None], (n_Mc_pts, n_eta, n_z)).reshape(-1))
-        m2_flat = np.ascontiguousarray(
-            np.broadcast_to(m2_2d[:, :, None], (n_Mc_pts, n_eta, n_z)).reshape(-1))
-        z_flat  = np.ascontiguousarray(
-            np.broadcast_to(_Z_GWAD[None, None, :], (n_Mc_pts, n_eta, n_z)).reshape(-1))
-        rate = nb_model_i_eval(m1_flat, m2_flat, z_flat,
-                               self._grid_data,
-                               self._lm1_min, self._lm1_step,
-                               self._lm2_min, self._lm2_step,
-                               self._lz_min,  self._lz_step
-                               ).reshape(n_Mc_pts, n_eta, n_z)
-        W = (_KERN_GWAD * _W_ETA_GWAD).astype(np.float64)
-        R_eff = np.einsum('iej,e->ij', rate, W)
-        self._R_eff_grid     = R_eff
-        self._R_eff_lMc_min  = lMc_min
-        self._R_eff_lMc_step = lMc_step
-        self._R_eff_n_Mc     = n_Mc_pts
-        cached = ModelISC._grid_cache.get(self.params_key, {})
-        cached.update(R_eff_grid=R_eff, R_eff_lMc_min=lMc_min,
-                      R_eff_lMc_step=lMc_step, R_eff_n_Mc=n_Mc_pts)
-        ModelISC._grid_cache[self.params_key] = cached

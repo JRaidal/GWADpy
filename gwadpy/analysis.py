@@ -139,7 +139,7 @@ def compute_likelihood(dt_grids, pdf_model, pta_data_dir, f_model, n_modes):
     log_L_modes = np.full(n_modes, np.nan)
     for k, j in paired:
         p_raw = np.exp(prob_raw[j])
-        norm  = np.trapz(p_raw, L10rho)
+        norm  = np.trapezoid(p_raw, L10rho)
         if norm <= 0:
             continue
         p_data_L10 = p_raw / norm                        # dP/d(log10 x), normalised
@@ -158,7 +158,7 @@ def compute_likelihood(dt_grids, pdf_model, pta_data_dir, f_model, n_modes):
         p_dat_i = interp1d(L10rho, p_data_L10, kind='linear',
                            bounds_error=False, fill_value=0.0)(x_comm)
 
-        L_k = np.trapz(p_mod_i * p_dat_i, x_comm)
+        L_k = np.trapezoid(p_mod_i * p_dat_i, x_comm)
         log_L_modes[k] = np.log(L_k) if L_k > 0 else -np.inf
 
     valid       = np.isfinite(log_L_modes)
@@ -168,7 +168,7 @@ def compute_likelihood(dt_grids, pdf_model, pta_data_dir, f_model, n_modes):
 
 def compute_sigma0_likelihood(sim, n_real, pta_data_dir,
                                pbh_scale=1.0, rng=None, kde_bw=0.12,
-                               s2_draws=None):
+                               s2_draws=None, mode='tail'):
     """
     Fast likelihood for MCMC: sample σ₀ via Monte Carlo, fit a KDE in
     log₁₀(σ) space, and compute the overlap integral with NANOGrav data.
@@ -184,6 +184,10 @@ def compute_sigma0_likelihood(sim, n_real, pta_data_dir,
     pta_data_dir : path to directory with density.npy / log10rhogrid.npy / freqs.npy
     pbh_scale    : binary-fraction scaling factor (multiplies all rates)
     rng          : numpy Generator (optional)
+    mode         : shape of dP/dOmega_GW: 'tail' uses the KDE of the MC draws,
+                   'lognormal' a Gaussian fitted to them in log10(sigma).
+                   With n_strong = 0 all realisations are identical and the
+                   model PDF is a delta function at the mean.
     kde_bw       : KDE bandwidth factor passed to gaussian_kde
     s2_draws     : (n_real, n_modes) pre-computed σ₀² draws (e.g. from
                    composite_sigma0_pdf); if supplied, sampling is skipped
@@ -225,29 +229,49 @@ def compute_sigma0_likelihood(sim, n_real, pta_data_dir,
     paired = [(int(np.argmin(np.abs(sim.f_obs - fj))), j)
               for j, fj in enumerate(fNG[:sim.n_modes])]
 
+    degenerate = np.all(np.ptp(s2, axis=0) <= 0.0)
+
     log_L_modes = np.full(sim.n_modes, np.nan)
     for k, j in paired:
         log10_s = np.log10(sigma[:, k])  # σ₀→ρ: complex→one-component RMS
 
-        kde = gaussian_kde(log10_s, bw_method=kde_bw)
-
         p_raw = np.exp(prob_raw[j])
-        norm  = np.trapz(p_raw, L10rho)
+        norm  = np.trapezoid(p_raw, L10rho)
         if norm <= 0:
             continue
         p_data = p_raw / norm   # dP / d log10(σ)
 
-        x_lo = max(log10_s.min(), L10rho.min())
-        x_hi = min(log10_s.max(), L10rho.max())
+        if degenerate:
+            L_k = float(interp1d(L10rho, p_data, kind='linear',
+                                 bounds_error=False, fill_value=0.0)(log10_s[0]))
+            log_L_modes[k] = np.log(L_k) if L_k > 0 else -np.inf
+            continue
+
+        if mode == 'lognormal':
+            mu_r, sd_r = float(np.mean(log10_s)), float(np.std(log10_s))
+            if sd_r <= 0:
+                continue
+            m_lo, m_hi = mu_r - 8.0 * sd_r, mu_r + 8.0 * sd_r
+        else:
+            m_lo, m_hi = log10_s.min(), log10_s.max()
+        x_lo = max(m_lo, L10rho.min())
+        x_hi = min(m_hi, L10rho.max())
         if x_lo >= x_hi:
             continue
 
         x_comm  = np.linspace(x_lo, x_hi, 3000)
-        p_mod_i = kde(x_comm)
+        if mode == 'lognormal':
+            mu, sd = float(np.mean(log10_s)), float(np.std(log10_s))
+            if sd <= 0:
+                continue
+            p_mod_i = (np.exp(-0.5 * ((x_comm - mu) / sd)**2)
+                       / (sd * np.sqrt(2.0 * np.pi)))
+        else:
+            p_mod_i = gaussian_kde(log10_s, bw_method=kde_bw)(x_comm)
         p_dat_i = interp1d(L10rho, p_data, kind='linear',
                            bounds_error=False, fill_value=0.0)(x_comm)
 
-        L_k = np.trapz(p_mod_i * p_dat_i, x_comm)
+        L_k = np.trapezoid(p_mod_i * p_dat_i, x_comm)
         log_L_modes[k] = np.log(L_k) if L_k > 0 else -np.inf
 
     valid = np.isfinite(log_L_modes)
@@ -276,7 +300,7 @@ def compute_variance_likelihood(s0_data, pta_data_dir, f_model, n_modes):
     log_L_modes = np.full(n_modes, np.nan)
     for k, j in paired:
         p_raw = np.exp(prob_raw[j])
-        norm  = np.trapz(p_raw, L10rho)
+        norm  = np.trapezoid(p_raw, L10rho)
         if norm <= 0:
             continue
         # dP/d log10(σ) → dP/d log10(σ₀²): Jacobian = 1/2
@@ -298,7 +322,7 @@ def compute_variance_likelihood(s0_data, pta_data_dir, f_model, n_modes):
         p_dat_i = interp1d(L10s2_ng, p_data_L10s2, kind='linear',
                            bounds_error=False, fill_value=0.0)(x_comm)
 
-        L_k = np.trapz(p_mod_i * p_dat_i, x_comm)
+        L_k = np.trapezoid(p_mod_i * p_dat_i, x_comm)
         log_L_modes[k] = np.log(L_k) if L_k > 0 else -np.inf
 
     valid       = np.isfinite(log_L_modes)

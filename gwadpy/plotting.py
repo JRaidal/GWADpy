@@ -212,12 +212,19 @@ def make_validation_plot(res, res_strong, res_weak, tail_norm,
                             rotation=_ang3, **_label_kw)
 
     _env = sim.env_params
-    if _env:
+    if _env and 'f_ref' in _env:
         _f_ref = _env.get('f_ref', 1e-20)
         _alpha = _env.get('alpha', 8/3)
         _beta  = _env.get('beta',  5/8)
         _env_str = (rf',  $f_{{\rm ref}}={_f_ref*1e9:.1f}$ nHz,'
                     rf'  $\alpha={_alpha:.3g}$,  $\beta={_beta:.3g}$')
+    elif _env and _env.get('t_ref_yr', 0.0) > 0:
+        _lt    = np.log10(_env['t_ref_yr'])
+        _alpha = _env.get('alpha', 0.0)
+        _beta  = _env.get('beta',  0.0)
+        _gamma = _env.get('gamma', 0.0)
+        _env_str = (rf',  $\log_{{10}}(t_{{\rm ref}}/{{\rm yr}})={_lt:.2f}$,'
+                    rf'  $\alpha={_alpha:.3g}$,  $\beta={_beta:.3g}$,  $\gamma={_gamma:.3g}$')
     else:
         _env_str = ',  GW only'
     plt.subplots_adjust(top=0.85)

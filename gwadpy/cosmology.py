@@ -42,12 +42,43 @@ def m1m2(Mc, eta):
     return m1, m2
 
 
-def residence_time(f_b, Mc_Msun, z, f_ref=1e-20, alpha=8/3, beta=5/8):
-    """GW + environmental hardening residence time [s]."""
+def residence_time(f_b, Mc_Msun, z, t_ref_yr=0.0, alpha=0.0, beta=0.0, gamma=0.0, eta=0.25):
+    """
+    GW + environmental hardening residence time dt/d ln f_b [s].
+
+    t_env = t_ref (1+z) (4 eta)^gamma (f_b/nHz)^alpha (M/10^9 Msun)^beta,
+    with M the total mass.  t_ref_yr = 0 gives GW-only evolution.
+    """
     Mc_sec = Mc_Msun * TSun
     t_GW   = (5.0/64.0) * (1+z) * Mc_sec**(-5.0/3.0) * (2*np.pi*f_b)**(-8.0/3.0)
-    if f_ref < 1e-15:   # GW-only: t_env >> t_GW, harmonic mean → (2/3)*t_GW
+    if t_ref_yr == 0.0:
         return (2.0/3.0) * t_GW
-    f_env  = f_ref * (Mc_Msun / 1e9)**(-beta)
-    t_env  = t_GW * (2 * f_b / f_env)**alpha
+    M_tot  = Mc_Msun / np.where(eta > 0, eta, 1e-10)**(3.0/5.0)
+    t_env  = (t_ref_yr * YEAR_IN_SEC * (1.0 + z) * (4.0 * eta)**gamma
+              * (f_b * 1e9)**alpha * (M_tot / 1e9)**beta)
     return (2.0/3.0) / (1.0/t_GW + 1.0/t_env)
+
+
+def env_from_fref(f_ref, alpha=8/3, beta=5/8):
+    """
+    Convert the (f_ref, alpha, beta) parametrisation of arXiv:2604.08506,
+    t_env = t_GW (2 f_b / f_ref)^alpha (Mc/10^9 Msun)^(alpha beta),
+    to the (t_ref_yr, alpha, beta, gamma) one used by residence_time.
+    """
+    a = alpha - 8.0/3.0
+    b = alpha * beta - 5.0/3.0
+    g = 0.6 * b
+    t_ref = ((5.0/64.0) * (2*np.pi)**(-8.0/3.0) * (1e9 * TSun)**(-5.0/3.0)
+             * (2.0 / f_ref)**alpha * 1e-9**a * 4.0**(-g))
+    return {'t_ref_yr': t_ref / YEAR_IN_SEC, 'alpha': a, 'beta': b, 'gamma': g}
+
+
+def env_parameters(env_params):
+    """Return (t_ref_yr, alpha, beta, gamma) from either parametrisation."""
+    p = dict(env_params or {})
+    if 'f_ref' in p:
+        if p['f_ref'] < 1e-15:
+            return 0.0, 0.0, 0.0, 0.0
+        p = env_from_fref(p['f_ref'], p.get('alpha', 8/3), p.get('beta', 5/8))
+    return (p.get('t_ref_yr', 0.0), p.get('alpha', 0.0),
+            p.get('beta', 0.0), p.get('gamma', 0.0))

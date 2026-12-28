@@ -54,9 +54,11 @@ python -m gwadpy [global options] {modelI|modelII|bpl} [model options]
 | `--f-end` | `100e-9` | Source frequency grid end [Hz] |
 | `--n-bins` | `103` | Number of source frequency bins |
 | `--window` | `tophat` | Window function: `sinc`, `tm`, `tophat`, `whitened` |
-| `--env-f-ref` | *(omit)* | Environmental hardening reference frequency [Hz]; omit for GW-only |
-| `--env-alpha` | `8/3` | Environmental hardening frequency power-law index |
-| `--env-beta` | `5/8` | Environmental hardening mass-ratio power-law index |
+| `--env-t-ref` | *(omit)* | Environmental hardening timescale `t_ref` [yr]; omit for GW-only |
+| `--env-alpha` | `0` | Frequency power-law index of `t_env` |
+| `--env-beta` | `0` | Total-mass power-law index of `t_env` |
+| `--env-gamma` | `0` | Mass-ratio power-law index of `t_env` |
+| `--env-f-ref` | *(omit)* | Reference frequency [Hz] of the earlier parametrisation (see below) |
 | `--n-workers` | auto | Worker threads for bin precomputation and simulation |
 | `--kde-bw` | `0.1` | KDE bandwidth (in log10 space) |
 | `--kde-max-pts` | `10000` | Maximum realisations used to fit each per-mode KDE |
@@ -64,6 +66,16 @@ python -m gwadpy [global options] {modelI|modelII|bpl} [model options]
 | `--variance` | off | Also produce a combined `dP/d ln σ₀²` + σ₀² violin plot |
 | `--variance-n-real` | `100000` | MC realisations for the σ₀² histogram bulk |
 | `--pta-data-dir` | *(omit)* | Path to PTA data directory (enables likelihood) |
+
+### Environmental hardening
+
+The binary hardening timescale is `1/t_hard = 1/t_GW + 1/t_env` with
+
+`t_env = t_ref (1+z) (4η)^γ (f_b/nHz)^α (M/10⁹ M☉)^β`,
+
+where `f_b` is the rest-frame orbital frequency, `M` the total mass and `η` the symmetric mass ratio ([arXiv:2609.13363](https://arxiv.org/abs/2609.13363)).
+
+The parametrisation of [arXiv:2604.08506](https://arxiv.org/abs/2604.08506), `t_env = t_GW (2 f_b/f_ref)^α' (M_c/10⁹ M☉)^(α'β')`, is still accepted: with `--env-f-ref`, `--env-alpha` and `--env-beta` are read as `α'` and `β'` (defaults `8/3` and `5/8`) and converted exactly, `α = α' − 8/3`, `β = α'β' − 5/3`, `γ = 3β/5`. In Python the same holds for `env_params={'f_ref': ..., 'alpha': ..., 'beta': ...}`; use `{'t_ref_yr': ..., 'alpha': ..., 'beta': ..., 'gamma': ...}` for the new form.
 
 ### Model options
 
@@ -91,8 +103,9 @@ python -m gwadpy bpl --N-b <float> --A-b <float> --p <float> --q <float> [--s 2.
 
 ```bash
 # ModelI with environmental hardening, compared to NANOGrav data
-python -m gwadpy --env-f-ref 3e-13 --pta-data-dir ./30f_fs{hd}_ceffyl \
-    modelI --a 8.95 --b 1.4 --sigma 0.47 --pbh 0.06
+python -m gwadpy --env-t-ref 4e4 --env-alpha 1.0 --env-beta -0.5 \
+    --pta-data-dir ./30f_fs{hd}_ceffyl \
+    modelI --a 8.95 --b 1.4 --sigma 0.47 --pbh 0.46
 
 # ModelII, custom output location
 python -m gwadpy --output-dir results --prefix run_mII modelII
@@ -101,6 +114,33 @@ python -m gwadpy --output-dir results --prefix run_mII modelII
 python -m gwadpy --window sinc --n-bins 30 --n-real 2000 \
     bpl --N-b 1e10 --A-b 1e-15 --p 4.0 --q 1.5
 ```
+
+## Population fit
+
+`mcmc_fit.py` fits the binary fraction `pbh` and the environmental hardening parameters to free-spectrum posteriors with [emcee](https://emcee.readthedocs.io), using the variance-averaged likelihood `gwadpy.analysis.compute_sigma0_likelihood`:
+
+```bash
+python mcmc_fit.py --pta-data-dir './30f_fs{hd}_ceffyl' --nwalkers 16 --nsteps 2000 \
+    --parallel --output chain.npz modelI --a 8.95 --b 1.4 --sigma 0.47
+```
+
+`--gw-only` samples `pbh` alone, `--pbh-scan` replaces the sampler by a one-dimensional scan, and `--likelihood {tail,lognormal,delta}` selects the shape assumed for the distribution of the spectrum. The PTA data are not distributed with this repository; see [PTA data format](#pta-data-format).
+
+## Individually resolvable sources
+
+The scripts next to the package apply the GWAD to individual sources, following [arXiv:2609.13363](https://arxiv.org/abs/2609.13363):
+
+| Script | Contents |
+|---|---|
+| `ska_event_map.py` | Sensitivity-curve handling, confusion background of the unresolved population, expected number of resolvable sources in chirp mass, redshift and frequency |
+| `ska_event_map_PSD.py` | Detection threshold including the confusion noise, iterated to a fixed point; maps of resolvable sources |
+| `candidates.py` | Electromagnetically identified SMBH binary candidates and their GW amplitudes |
+| `count_N_candidates.py` | Expected number of binaries louder than a candidate, `N(>A, >f)`, over a posterior chain |
+| `plot_candidate_snr.py` | Signal-to-noise ratios of the candidates |
+
+They read the posterior chains written by `mcmc_fit.py`: `.npz` files with arrays `chain` (samples × parameters), `log_prob` and `param_names` (`pbh` for GW-only; `pbh`, `log10_tref_yr`, `alpha`, `beta`, `gamma` with environmental effects).
+
+`gwadpy/data/example_skao_like_curve.txt` is an example single-source sensitivity curve (characteristic strain at S/N = 1 against frequency), digitised from Fig. 3 of [Shannon et al. (2025)](https://arxiv.org/abs/2512.16163). It is approximate and is not the official SKAO sensitivity curve. Any curve in the same two-column format can be used instead with `ska_event_map.use_curve(path)`.
 
 ## Outputs
 
@@ -137,3 +177,7 @@ The residual PDF at each mode is a three-region composite:
   `Λ_k = (1/256π³) ∫ df/f⁴ C(f) |w_k^+(f)|³`
 
   with no Monte Carlo sampling.
+
+## Development note
+
+GWADpy started as Mathematica code and was rewritten in Python by the authors. Claude (Anthropic) was then used to help clean up, optimise and extend the code. The authors have validated the results and take responsibility for the code.

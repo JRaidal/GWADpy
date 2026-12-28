@@ -13,7 +13,7 @@ from scipy.integrate import simpson
 from numpy.polynomial.legendre import leggauss
 
 from .constants import KPC_TO_SECONDS, TSun, YEAR_IN_SEC
-from .cosmology import DVc, DLz, m1m2, residence_time
+from .cosmology import DVc, DLz, m1m2, residence_time, env_parameters
 from .merger_rates import ModelI, ModelII
 
 # ── Optional fine-grained profiling ──────────────────────────────────────────
@@ -38,12 +38,8 @@ def print_gwad_profile():
         n = max(_prof_counts.values())
         total = sum(_prof_totals.values())
         print(f"\n  _gwad_density profile  ({n} calls, Σ={total*1e3:.1f} ms/call × n_calls):")
-        keys = ('f_b+Mc_2d', 'tau_2d', 'R_eff_eval', 'integrate_2d',
-                'broadcast+m1m2', 'rate_model', 'integrand', 'simpson')
-        for k in keys:
-            v = _prof_totals.get(k, 0.0)
-            if v > 0 or k in ('f_b+Mc_2d', 'tau_2d'):
-                print(f"    {k:<20s}: {v/n*1e3:7.2f} ms/call  ({100*v/total:.1f}%)")
+        for k, v in _prof_totals.items():
+            print(f"    {k:<20s}: {v/n*1e3:7.2f} ms/call  ({100*v/total:.1f}%)")
 
 _GL_XI, _GL_WI = leggauss(2)
 
@@ -52,11 +48,18 @@ _LOGZ_GWAD  = np.linspace(np.log10(1e-9), np.log10(8.0), 150)
 _Z_GWAD     = 10.0 ** _LOGZ_GWAD
 _DV_GWAD    = DVc(_Z_GWAD) * 1e-9 * _Z_GWAD * np.log(10) / (1.0 + _Z_GWAD)
 _DL_SEC_GWAD = DLz(_Z_GWAD) * KPC_TO_SECONDS
-_ETA_GWAD   = np.linspace(1e-3, 0.249, 40)
-_DISC_GWAD  = 1.0 - 4.0 * _ETA_GWAD
-_KERN_GWAD  = np.where(_DISC_GWAD > 1e-10,
-                       1.0 / (_ETA_GWAD * np.sqrt(_DISC_GWAD)),
-                       0.0)
+
+# ── η quadrature: Gauss-Legendre in ln η ─────────────────────────────────────
+_N_ETA_GWAD = 12
+_ETA_MIN_GWAD, _ETA_MAX_GWAD = 1e-3, 0.249
+_x_gl, _w_gl = leggauss(_N_ETA_GWAD)
+_la, _lb     = np.log(_ETA_MIN_GWAD), np.log(_ETA_MAX_GWAD)
+_ETA_GWAD    = np.exp(0.5*(_la + _lb) + 0.5*(_lb - _la) * _x_gl)
+_W_ETA_GWAD  = _ETA_GWAD * (0.5 * (_lb - _la) * _w_gl)
+_DISC_GWAD   = 1.0 - 4.0 * _ETA_GWAD
+_KERN_GWAD   = np.where(_DISC_GWAD > 1e-10,
+                        1.0 / (_ETA_GWAD * np.sqrt(_DISC_GWAD)),
+                        0.0)
 
 # ── m1/m2 coefficients: m1 = Mc·_M1C_GWAD[k], m2 = Mc·_M2C_GWAD[k] ──────────
 _s_eta    = np.sqrt(np.maximum(1.0 - 4.0 * _ETA_GWAD, 0.0))
@@ -68,12 +71,17 @@ _M2C_GWAD = -((-1.0 + _s_eta + 2.0 * _ETA_GWAD) * _A5_eta) / (
               2.0 * _21_5 * np.power(_ETA_GWAD, 1.6))
 del _s_eta, _A_term, _A5_eta, _21_5
 
-# ── Trapz weights for the (z, η) double integration ──────────────────────────
+# ── Weights for the (z, η) double integration ────────────────────────────────
 _dlogz     = _LOGZ_GWAD[1] - _LOGZ_GWAD[0]
 _W_Z_GWAD  = np.full(len(_LOGZ_GWAD), _dlogz); _W_Z_GWAD[0] *= 0.5; _W_Z_GWAD[-1] *= 0.5
-_deta      = _ETA_GWAD[1] - _ETA_GWAD[0]
-_W_ETA_GWAD = np.full(len(_ETA_GWAD), _deta); _W_ETA_GWAD[0] *= 0.5; _W_ETA_GWAD[-1] *= 0.5
 _W2D_GWAD  = _W_Z_GWAD[:, None] * _W_ETA_GWAD[None, :]   # (n_z, n_eta)
+
+# Effective η for rate models without an η-resolved table: geometric mean of 4η
+# under the kernel K(η) = 1/(η√(1−4η)).
+_ETA_EFF_FOUR = np.exp(
+    np.dot(_KERN_GWAD * _W_ETA_GWAD, np.log(4.0 * _ETA_GWAD)) /
+    np.dot(_KERN_GWAD, _W_ETA_GWAD)
+)
 
 
 class BrokenPowerLawGWAD:
@@ -91,14 +99,36 @@ class BrokenPowerLawGWAD:
         return self.N_b * (self.p + self.q)**self.s / denom
 
 
+def tau_over_eta(f_b, Mc_Msun, z, t_ref_yr, alpha, beta, gamma, eta):
+    """
+    residence_time on a grid of η, appended as a trailing axis [s].
+
+    t_GW has no η and t_env = T_0(f_b, Mc, z) · η^(γ − 3β/5), so the powers are
+    evaluated once on the η-free grid.
+    """
+    f_b = np.asarray(f_b, dtype=float)
+    Mc  = np.asarray(Mc_Msun, dtype=float)
+    z   = np.asarray(z, dtype=float)
+    eta = np.asarray(eta, dtype=float)
+
+    t_GW = (5.0/64.0) * (1.0 + z) * (Mc * TSun)**(-5.0/3.0) * (2*np.pi*f_b)**(-8.0/3.0)
+    t_GW = np.broadcast_to(t_GW, np.broadcast_shapes(f_b.shape, Mc.shape, z.shape))
+    if t_ref_yr == 0.0:
+        return np.repeat((2.0/3.0) * t_GW[..., None], len(eta), axis=-1)
+
+    T0 = (t_ref_yr * YEAR_IN_SEC * (1.0 + z) * (4.0**gamma)
+          * (f_b * 1e9)**alpha * (Mc / 1e9)**beta)
+    tg = t_GW[..., None]
+    te = np.asarray(T0)[..., None] * eta**(gamma - 0.6*beta)
+    return (2.0/3.0) * tg * te / (tg + te)
+
+
 def _gwad_density(A_array, f, rate_model, env_params, z_min=0.0):
     """Compute dN/(dA d ln f) at a single frequency f."""
     if isinstance(rate_model, BrokenPowerLawGWAD):
         return rate_model(A_array)
 
-    f_ref     = (env_params or {}).get('f_ref', 1e-20)
-    alpha_env = (env_params or {}).get('alpha', 8/3)
-    beta_env  = (env_params or {}).get('beta',  5/8)
+    t_ref_yr, alpha_env, beta_env, gamma_env = env_parameters(env_params)
 
     logz     = _LOGZ_GWAD
     Z        = _Z_GWAD
@@ -121,10 +151,46 @@ def _gwad_density(A_array, f, rate_model, env_params, z_min=0.0):
               (4.0 * (1.0 + Z[None, :]) * (2.0*np.pi*f_b[None, :])**(2.0/3.0)))**(3.0/5.0) / TSun
     _acc('f_b+Mc_2d', t0)
 
+    # t_env ∝ η^p_eta, so the residence time depends on η unless p_eta = 0
+    p_eta = gamma_env - 0.6 * beta_env
+    eta_matters = (t_ref_yr != 0.0) and abs(p_eta) > 1e-12
+
+    if eta_matters and hasattr(rate_model, 'R_eta_slice'):
+        # ModelI with the η-resolved rate table: ∫ K R τ(η) dη summed slice by slice
+        t0 = _t()
+        flat, t_w = rate_model.R_eta_mc_weights(Mc_2d)
+        _acc('R_eta_prep', t0)
+
+        t0 = _t()
+        z_2d   = Z[None, :]
+        fb_2d  = f_b[None, :]
+        t_GW   = (5.0/64.0) * (1.0 + z_2d) * (Mc_2d * TSun)**(-5.0/3.0) \
+                 * (2.0*np.pi*fb_2d)**(-8.0/3.0)
+        T0     = (t_ref_yr * YEAR_IN_SEC * (1.0 + z_2d) * (4.0**gamma_env)
+                  * (fb_2d * 1e9)**alpha_env * (Mc_2d / 1e9)**beta_env)
+        c      = t_GW / T0
+        ep     = _ETA_GWAD ** p_eta
+        _acc('tau_prep', t0)
+
+        t0 = _t()
+        acc = np.zeros_like(c)
+        Rk  = np.empty_like(c)
+        tmp = np.empty_like(c)
+        for k in range(len(ep)):
+            rate_model.R_eta_slice(k, flat, t_w, out=Rk)
+            np.multiply(Rk, ep[k], out=Rk)
+            np.add(c, ep[k], out=tmp)
+            np.divide(Rk, tmp, out=tmp)
+            acc += tmp
+        S = (2.0/3.0) * t_GW * acc
+        _acc('eta_sum', t0)
+
+        return (S * (0.6 / A_arr[:, None])) @ (dV_dlogz * _W_Z_GWAD / YEAR_IN_SEC)
+
     t0 = _t()
     tau_2d = residence_time(f_b[None, :], Mc_2d, Z[None, :],
-                            f_ref=f_ref, alpha=alpha_env,
-                            beta=beta_env) / YEAR_IN_SEC
+                            t_ref_yr=t_ref_yr, alpha=alpha_env, beta=beta_env,
+                            gamma=gamma_env, eta=_ETA_EFF_FOUR / 4.0) / YEAR_IN_SEC
     _acc('tau_2d', t0)
 
     if isinstance(rate_model, ModelII):
@@ -144,7 +210,7 @@ def _gwad_density(A_array, f, rate_model, env_params, z_min=0.0):
         _acc('integrate_2d', t0)
         return result
 
-    else:  # ModelI without R_eff precomputed (fallback)
+    else:  # generic rate_model(m1, m2, z)
         t0 = _t()
         Mc_3d  = Mc_2d[:, :, None]
         Z_3d   = np.broadcast_to(Z[None, :, None], (*Mc_2d.shape, len(_ETA_GWAD)))
@@ -156,10 +222,17 @@ def _gwad_density(A_array, f, rate_model, env_params, z_min=0.0):
         rate = rate_model(m1_3d, m2_3d, Z_3d)
         _acc('rate_model', t0)
 
+        if eta_matters:
+            tau_int = tau_over_eta(f_b[None, :], Mc_2d, Z[None, :], t_ref_yr,
+                                   alpha_env, beta_env, gamma_env,
+                                   _ETA_GWAD) / YEAR_IN_SEC
+        else:
+            tau_int = tau_2d[:, :, None]
+
         t0 = _t()
         integrand = (_KERN_GWAD[None, None, :] * rate
                      * (0.6 / A_arr[:, None, None])
-                     * tau_2d[:, :, None]
+                     * tau_int
                      * dV_dlogz[None, :, None])
         _acc('integrand', t0)
 

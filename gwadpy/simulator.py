@@ -17,7 +17,7 @@ from numpy.polynomial.legendre import leggauss
 from scipy.integrate import cumulative_trapezoid, simpson
 from scipy.interpolate import interp1d
 
-from .gwad import calculate_gwad, _gwad_density
+from .gwad import calculate_gwad, _gwad_density, _ETA_GWAD
 from .windows import (sample_absR, R_MEAN_SQ, WINDOWS,
                       _R_CDF_AXIS, _R_VALS_AXIS)
 from ._nb_kernels import (NUMBA_AVAILABLE, nb_accumulate_strong,
@@ -38,7 +38,7 @@ def _timed(label, timings):
 class GlobalResidualsSimulator:
     def __init__(self, gwad_model, env_params, T_obs, n_modes,
                  source_f_edges, A_common, window_fn=None,
-                 cache_dir='.bin_cache'):
+                 cache_dir='.bin_cache', max_cache_files=None):
         self.gwad_model     = gwad_model
         self.env_params     = env_params or {}
         self.T_obs          = T_obs
@@ -48,8 +48,9 @@ class GlobalResidualsSimulator:
         self.bin_centers    = 0.5 * (source_f_edges[:-1] + source_f_edges[1:])
         self.n_bins         = len(self.bin_centers)
         self.A_common       = np.asarray(A_common)
-        self.window_fn      = window_fn
-        self.cache_dir      = cache_dir
+        self.window_fn        = window_fn
+        self.cache_dir        = cache_dir
+        self.max_cache_files  = max_cache_files
         self._bin_cache       = None
         self._cached_n_strong = None
         # Infer window name for numba dispatch (None → numpy fallback)
@@ -60,7 +61,8 @@ class GlobalResidualsSimulator:
 
     def _cache_key(self, n_strong):
         h = hashlib.md5()
-        h.update(b"v18_gwad_dens")
+        h.update(b"v19_eta_exact")
+        h.update(np.ascontiguousarray(_ETA_GWAD, dtype=np.float64).tobytes())
         h.update(self.source_f_edges.tobytes())
         h.update(self.A_common.tobytes())
         h.update(self.f_obs.tobytes())
@@ -183,16 +185,21 @@ class GlobalResidualsSimulator:
                     gwad_log_A=gwad_log_A, gwad_log_D=gwad_log_D)
 
     def precompute_bin_stats(self, n_strong, n_workers=None, force=False):
-        """Pre-compute and cache per-bin amplitude statistics."""
-        cache_path = self._cache_path(n_strong)
-        if not force and os.path.exists(cache_path):
-            with open(cache_path, 'rb') as fh:
-                self._bin_cache = pickle.load(fh)
-            self._cached_n_strong = n_strong
-            print(f"  Bin stats: {len(self._bin_cache)} bins loaded from cache.")
-            if NUMBA_AVAILABLE and self.window_name is not None:
-                _nb_warmup(self.window_name, self.n_modes)
-            return
+        """Pre-compute and cache per-bin amplitude statistics (cache_dir=None disables the disk cache)."""
+        cache_path = None
+        if self.cache_dir is not None:
+            cache_path = self._cache_path(n_strong)
+            if not force and os.path.exists(cache_path):
+                try:
+                    with open(cache_path, 'rb') as fh:
+                        self._bin_cache = pickle.load(fh)
+                    self._cached_n_strong = n_strong
+                    print(f"  Bin stats: {len(self._bin_cache)} bins loaded from cache.")
+                    if NUMBA_AVAILABLE and self.window_name is not None:
+                        _nb_warmup(self.window_name, self.n_modes)
+                    return
+                except (OSError, pickle.UnpicklingError):
+                    pass
 
         n_w = n_workers or min(self.n_bins, os.cpu_count() or 4)
         print(f"  Precomputing {self.n_bins} bins (n_workers={n_w}) ...", end='', flush=True)
@@ -208,8 +215,26 @@ class GlobalResidualsSimulator:
 
         print(f" done ({time.perf_counter()-t0:.1f} s)")
         self._cached_n_strong = n_strong
-        with open(cache_path, 'wb') as fh:
-            pickle.dump(self._bin_cache, fh)
+
+        if cache_path is not None:
+            try:
+                with open(cache_path, 'wb') as fh:
+                    pickle.dump(self._bin_cache, fh)
+            except OSError:
+                pass
+
+            if self.max_cache_files is not None and self.max_cache_files > 0:
+                import glob as _glob
+                files = sorted(
+                    _glob.glob(os.path.join(self.cache_dir, 'bin_stats_*.pkl')),
+                    key=os.path.getmtime,
+                )
+                for old in files[:-self.max_cache_files]:
+                    try:
+                        os.remove(old)
+                    except OSError:
+                        pass
+
         if NUMBA_AVAILABLE and self.window_name is not None:
             _nb_warmup(self.window_name, self.n_modes)
 
@@ -323,7 +348,7 @@ class GlobalResidualsSimulator:
                 dens   = np.where(valid, np.exp(logD_v.reshape(N_x, N_R)), 0.0)
                 integrand_lnf[:, fi] = np.mean(A_star * dens, axis=1)
 
-            pdf += np.trapz(integrand_lnf, x=np.log(f_pts), axis=1)
+            pdf += np.trapezoid(integrand_lnf, x=np.log(f_pts), axis=1)
 
         return pdf
 

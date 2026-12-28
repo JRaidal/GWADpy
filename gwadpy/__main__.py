@@ -50,12 +50,17 @@ def build_parser():
                                help='PTA window function')
 
     # Environment (optional)
+    p.add_argument('--env-t-ref', type=float, default=None,
+                                  help='Environmental hardening timescale t_ref [yr] (omit for GW-only)')
+    p.add_argument('--env-alpha', type=float, default=None,
+                                  help='Frequency power-law index of t_env (default: 0, or 8/3 with --env-f-ref)')
+    p.add_argument('--env-beta',  type=float, default=None,
+                                  help='Mass power-law index of t_env (default: 0, or 5/8 with --env-f-ref)')
+    p.add_argument('--env-gamma', type=float, default=0.0,
+                                  help='Mass-ratio power-law index of t_env')
     p.add_argument('--env-f-ref', type=float, default=None,
-                                  help='Environmental hardening f_ref [Hz] (omit for GW-only)')
-    p.add_argument('--env-alpha', type=float, default=8/3,
-                                  help='Environmental hardening frequency power-law index (default: 8/3)')
-    p.add_argument('--env-beta',  type=float, default=5/8,
-                                  help='Environmental hardening mass-ratio power-law index (default: 5/8)')
+                                  help='Reference frequency [Hz] of the arXiv:2604.08506 parametrisation; '
+                                       'alpha and beta are then interpreted in that parametrisation')
 
     # Parallelisation
     p.add_argument('--n-workers', type=int, default=None,
@@ -121,8 +126,15 @@ def main():
     prefix = os.path.join(args.output_dir, args.prefix)
 
     # ── Build model ──────────────────────────────────────────────────────────
-    if args.env_f_ref is not None:
-        env_params = {'f_ref': args.env_f_ref, 'alpha': args.env_alpha, 'beta': args.env_beta}
+    if args.env_t_ref is not None and args.env_f_ref is not None:
+        raise SystemExit('Give either --env-t-ref or --env-f-ref, not both.')
+    _or = lambda v, d: d if v is None else v
+    if args.env_t_ref is not None:
+        env_params = {'t_ref_yr': args.env_t_ref, 'alpha': _or(args.env_alpha, 0.0),
+                      'beta': _or(args.env_beta, 0.0), 'gamma': args.env_gamma}
+    elif args.env_f_ref is not None:
+        env_params = {'f_ref': args.env_f_ref, 'alpha': _or(args.env_alpha, 8/3),
+                      'beta': _or(args.env_beta, 5/8)}
     else:
         env_params = {}
 
