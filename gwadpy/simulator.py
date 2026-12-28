@@ -61,7 +61,7 @@ class GlobalResidualsSimulator:
 
     def _cache_key(self, n_strong):
         h = hashlib.md5()
-        h.update(b"v19_eta_exact")
+        h.update(b"v20_strong_count")
         h.update(np.ascontiguousarray(_ETA_GWAD, dtype=np.float64).tobytes())
         h.update(self.source_f_edges.tobytes())
         h.update(self.A_common.tobytes())
@@ -117,10 +117,11 @@ class GlobalResidualsSimulator:
             A_fine  = A.copy()
             dN_fine = dN_dA.copy()
 
-        # N(<A) = ∫ A dN/dA d(lnA)  — cumulative trapezoid in log space
-        N_lt = cumulative_trapezoid(dN_fine * A_fine, x=np.log(A_fine), initial=0)
-        N_gt = N_lt[-1] - N_lt
-        N_tot = float(N_lt[-1])
+        # N(>A) = ∫ A dN/dA d(lnA), accumulated from the top: the loud sources are
+        # a tiny fraction of the total, so N_tot - N(<A) loses them to rounding
+        N_gt = -cumulative_trapezoid((dN_fine * A_fine)[::-1], x=np.log(A_fine)[::-1],
+                                     initial=0)[::-1]
+        N_tot = float(N_gt[0])
 
         # ── Threshold amplitude A_th ──────────────────────────────────────────
         if N_tot <= n_strong:
