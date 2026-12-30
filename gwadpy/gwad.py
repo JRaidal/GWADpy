@@ -15,6 +15,7 @@ from numpy.polynomial.legendre import leggauss
 from .constants import KPC_TO_SECONDS, TSun, YEAR_IN_SEC
 from .cosmology import DVc, DLz, m1m2, residence_time, env_parameters
 from .merger_rates import ModelI, ModelII
+from .eccentricity import eccentric_rate, eccentric_rate_env
 
 # ── Optional fine-grained profiling ──────────────────────────────────────────
 # Call enable_gwad_profiling() before precompute, then print_gwad_profile() after.
@@ -49,27 +50,22 @@ _Z_GWAD     = 10.0 ** _LOGZ_GWAD
 _DV_GWAD    = DVc(_Z_GWAD) * 1e-9 * _Z_GWAD * np.log(10) / (1.0 + _Z_GWAD)
 _DL_SEC_GWAD = DLz(_Z_GWAD) * KPC_TO_SECONDS
 
-# ── η quadrature: Gauss-Legendre in ln η ─────────────────────────────────────
+# ── η quadrature: Gauss-Legendre in ln(m1/m2), where K(η) dη = d ln(m1/m2) ───
 _N_ETA_GWAD = 12
-_ETA_MIN_GWAD, _ETA_MAX_GWAD = 1e-3, 0.249
+_ETA_MIN_GWAD, _ETA_MAX_GWAD = 1e-3, 0.25
 _x_gl, _w_gl = leggauss(_N_ETA_GWAD)
-_la, _lb     = np.log(_ETA_MIN_GWAD), np.log(_ETA_MAX_GWAD)
-_ETA_GWAD    = np.exp(0.5*(_la + _lb) + 0.5*(_lb - _la) * _x_gl)
-_W_ETA_GWAD  = _ETA_GWAD * (0.5 * (_lb - _la) * _w_gl)
-_DISC_GWAD   = 1.0 - 4.0 * _ETA_GWAD
-_KERN_GWAD   = np.where(_DISC_GWAD > 1e-10,
-                        1.0 / (_ETA_GWAD * np.sqrt(_DISC_GWAD)),
-                        0.0)
+_s_min       = np.sqrt(1.0 - 4.0 * _ETA_MIN_GWAD)
+_u_max       = np.log((1.0 + _s_min) / (1.0 - _s_min))
+_Q_GWAD      = np.exp(-0.5 * _u_max * (_x_gl + 1.0))            # m2/m1
+_ETA_GWAD    = _Q_GWAD / (1.0 + _Q_GWAD)**2
+_DISC_GWAD   = ((1.0 - _Q_GWAD) / (1.0 + _Q_GWAD))**2
+_KERN_GWAD   = 1.0 / (_ETA_GWAD * np.sqrt(_DISC_GWAD))
+_W_ETA_GWAD  = 0.5 * _u_max * _w_gl / _KERN_GWAD
 
 # ── m1/m2 coefficients: m1 = Mc·_M1C_GWAD[k], m2 = Mc·_M2C_GWAD[k] ──────────
-_s_eta    = np.sqrt(np.maximum(1.0 - 4.0 * _ETA_GWAD, 0.0))
-_A_term   = 1.0 + _s_eta + _ETA_GWAD * (-5.0 - 3.0*_s_eta + (5.0 + _s_eta) * _ETA_GWAD)
-_A5_eta   = np.power(_A_term, 0.2)
-_21_5     = np.power(2.0, 0.2)
-_M1C_GWAD = _A5_eta / (_21_5 * np.power(_ETA_GWAD, 0.6))
-_M2C_GWAD = -((-1.0 + _s_eta + 2.0 * _ETA_GWAD) * _A5_eta) / (
-              2.0 * _21_5 * np.power(_ETA_GWAD, 1.6))
-del _s_eta, _A_term, _A5_eta, _21_5
+_M1C_GWAD = _ETA_GWAD**(-0.6) / (1.0 + _Q_GWAD)
+_M2C_GWAD = _ETA_GWAD**(-0.6) * _Q_GWAD / (1.0 + _Q_GWAD)
+del _s_min
 
 # ── Weights for the (z, η) double integration ────────────────────────────────
 _dlogz     = _LOGZ_GWAD[1] - _LOGZ_GWAD[0]
@@ -129,6 +125,10 @@ def _gwad_density(A_array, f, rate_model, env_params, z_min=0.0):
         return rate_model(A_array)
 
     t_ref_yr, alpha_env, beta_env, gamma_env = env_parameters(env_params)
+    env      = env_params or {}
+    ecc_mean = env.get('ecc_mean', 0.0)
+    if ecc_mean > 0.0 and not hasattr(rate_model, 'R_eff_eval'):
+        raise NotImplementedError('eccentricity is implemented for ModelI only')
 
     logz     = _LOGZ_GWAD
     Z        = _Z_GWAD
@@ -155,7 +155,7 @@ def _gwad_density(A_array, f, rate_model, env_params, z_min=0.0):
     p_eta = gamma_env - 0.6 * beta_env
     eta_matters = (t_ref_yr != 0.0) and abs(p_eta) > 1e-12
 
-    if eta_matters and hasattr(rate_model, 'R_eta_slice'):
+    if eta_matters and hasattr(rate_model, 'R_eta_slice') and not ecc_mean > 0.0:
         # ModelI with the η-resolved rate table: ∫ K R τ(η) dη summed slice by slice
         t0 = _t()
         flat, t_w = rate_model.R_eta_mc_weights(Mc_2d)
@@ -189,7 +189,8 @@ def _gwad_density(A_array, f, rate_model, env_params, z_min=0.0):
 
     t0 = _t()
     tau_2d = residence_time(f_b[None, :], Mc_2d, Z[None, :],
-                            t_ref_yr=t_ref_yr, alpha=alpha_env, beta=beta_env,
+                            t_ref_yr=0.0 if ecc_mean > 0.0 else t_ref_yr,
+                            alpha=alpha_env, beta=beta_env,
                             gamma=gamma_env, eta=_ETA_EFF_FOUR / 4.0) / YEAR_IN_SEC
     _acc('tau_2d', t0)
 
@@ -201,7 +202,15 @@ def _gwad_density(A_array, f, rate_model, env_params, z_min=0.0):
     elif hasattr(rate_model, 'R_eff_eval'):
         # ModelI fast path: η-integrated rate precomputed as 2-D table.
         t0 = _t()
-        R_eff_2d = rate_model.R_eff_eval(Mc_2d, Z)
+        if ecc_mean > 0.0 and t_ref_yr != 0.0:
+            R_eff_2d = eccentric_rate_env(rate_model, Mc_2d, Z, f, ecc_mean,
+                                          env.get('ecc_f0', 2e-9), t_ref_yr, alpha_env,
+                                          beta_env, gamma_env, env.get('ecc_n_max'))
+        elif ecc_mean > 0.0:
+            R_eff_2d = eccentric_rate(rate_model, Mc_2d, Z, f, ecc_mean,
+                                      env.get('ecc_f0', 2e-9), env.get('ecc_n_max'))
+        else:
+            R_eff_2d = rate_model.R_eff_eval(Mc_2d, Z)
         _acc('R_eff_eval', t0)
 
         t0 = _t()

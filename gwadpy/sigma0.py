@@ -1,7 +1,7 @@
 """
 σ₀ mixing distribution: dP/d ln σ₀.
 
-σ₀²_k = σ²_weak,k + Σ_i PREFACTOR · A_i² · |w_k⁺(f_i)|² / f_i²
+σ₀²_k = σ²_weak,k + Σ_i PREFACTOR · A_i² · (|w_k⁺(f_i)|² + |w_k⁻(f_i)|²) / f_i²
 
 Requires a GlobalResidualsSimulator with _bin_cache populated.
 """
@@ -38,7 +38,8 @@ def _sigma2_mean(sim, n_f=20):
         A_mid   = np.sqrt(A_arr[:-1] * A_arr[1:])
         A2_mean = float(np.sum(A_mid**2 * np.diff(cdf_arr)))
         f_q     = np.exp(np.linspace(np.log(s['flo']), np.log(s['fhi']), n_f))
-        Gk      = (np.abs(sim.window_fn(f_q[:, None], f_obs[None, :], sim.T_obs))**2
+        Gk      = ((np.abs(sim.window_fn( f_q[:, None], f_obs[None, :], sim.T_obs))**2
+                    + np.abs(sim.window_fn(-f_q[:, None], f_obs[None, :], sim.T_obs))**2)
                    / f_q[:, None]**2)
         mean   += s['N_strong'] * _PREFACTOR * A2_mean * Gk.mean(axis=0)
     return mean
@@ -128,8 +129,9 @@ def compute_sigma0_tail(sim, sigma0_grid, sw=None, n_f_quad=30):
         f_q   = np.exp(np.linspace(np.log(s['flo']), np.log(s['fhi']), n_f_quad))
         fq_2d = f_q[:, None]
         fk_2d = f_obs[None, :]
-        # G_k(f) = |w_k⁺(f)|²/f²:  (n_f_quad, n_modes)
-        Gk = np.abs(sim.window_fn(fq_2d, fk_2d, sim.T_obs)) ** 2 / fq_2d ** 2
+        # G_k(f) = (|w_k⁺(f)|² + |w_k⁻(f)|²)/f²:  (n_f_quad, n_modes)
+        Gk = (np.abs(sim.window_fn( fq_2d, fk_2d, sim.T_obs)) ** 2
+              + np.abs(sim.window_fn(-fq_2d, fk_2d, sim.T_obs)) ** 2) / fq_2d ** 2
 
         # δ = σ₀² − σ²_weak,k ≥ 0:  (n_s0, n_modes)
         delta = np.maximum(s0_sq[:, None] - sw[None, :], 0.0)

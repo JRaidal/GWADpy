@@ -116,7 +116,7 @@ class _PhysicsEngine:
         def Dg(z):
             om, ol = OmMz(z), OmLz(z)
             return 5/2*om/(om**(4/7)-ol+(1+om/2)*(1+ol/70))/(1+z)/0.78694
-        term = 0.123*np.log10(Ol*(1+z)**3/(Ol*(1+z)**3+1-Ol))
+        term = 0.0123*np.log10(Om*(1+z)**3/(Om*(1+z)**3+1-Om))
         return 3/5*(3*np.pi/2)**(2/3)/Dg(z)*(1+term)
 
 

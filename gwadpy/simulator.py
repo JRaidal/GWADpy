@@ -24,6 +24,15 @@ from ._nb_kernels import (NUMBA_AVAILABLE, nb_accumulate_strong,
                           nb_accumulate_tail, warmup as _nb_warmup)
 
 _GL_XI_SIM, _GL_WI_SIM = leggauss(8)
+_PHI_BEAT = (np.arange(8) + 0.5) * np.pi / 8
+
+
+def _beat_abs(w_p, w_m):
+    """|e^{iδ} w⁺ − e^{−iδ} w⁻| on the phase nodes 2δ = _PHI_BEAT, appended as a trailing axis."""
+    w_p = np.asarray(w_p); w_m = np.asarray(w_m)
+    cross = (w_p * np.conj(w_m))[..., None] * np.exp(1j * _PHI_BEAT)
+    sq = (np.abs(w_p)**2 + np.abs(w_m)**2)[..., None] - 2.0 * cross.real
+    return np.sqrt(np.maximum(sq, 0.0))
 
 
 @contextmanager
@@ -61,7 +70,7 @@ class GlobalResidualsSimulator:
 
     def _cache_key(self, n_strong):
         h = hashlib.md5()
-        h.update(b"v20_strong_count")
+        h.update(b"v21_weak_cov")
         h.update(np.ascontiguousarray(_ETA_GWAD, dtype=np.float64).tobytes())
         h.update(self.source_f_edges.tobytes())
         h.update(self.A_common.tobytes())
@@ -97,6 +106,7 @@ class GlobalResidualsSimulator:
                             strong_cdf=None, strong_A_arr=None,
                             C_fs=0.0,
                             sigma2_weak_per_mode=np.zeros(self.n_modes),
+                            weak_cov=np.zeros((2 * self.n_modes, 2 * self.n_modes)),
                             delta_lnf=float(np.log(fhi / flo)),
                             gwad_log_A=np.array([]), gwad_log_D=np.array([]))
 
@@ -146,28 +156,41 @@ class GlobalResidualsSimulator:
                 strong_cdf   = cdf / cdf[-1]
                 strong_A_arr = A_fine[mask_s]
 
-        # ── C_fs = max_A [A^4 · dN/dA] on fine grid (nanmax ignores NaN fill) ─
-        C_fs = float(np.nanmax(A_fine**4 * dN_fine))
+        # ── C_fs = A^4 · dN/dA at the top of the amplitude grid ───────────────
+        _tail = A_fine**4 * dN_fine
+        _ok   = np.isfinite(_tail) & (_tail > 0)
+        C_fs  = float(_tail[_ok][-1]) if _ok.any() else 0.0
 
         # ── sigma2_weak: GL quadrature over log(f), simpson on coarse A grid ──
         lnlo      = np.log(flo); lnhi = np.log(fhi)
         half_dlnf = 0.5 * (lnhi - lnlo)
         f_quad    = np.exp(0.5*(lnlo+lnhi) + 0.5*(lnhi-lnlo)*_GL_XI_SIM)
         sigma2_weak_per_mode = np.zeros(self.n_modes)
+        weak_cov = np.zeros((2 * self.n_modes, 2 * self.n_modes))
 
+        # δt_k = x (w⁺ + w⁻) + i y (w⁺ − w⁻) for a weak bin amplitude x + i y;
+        # weak_cov is the covariance of (Re δt, Im δt) per unit variance of x, y
         mask_weak = A < A_th
         for qi in range(len(_GL_XI_SIM)):
             fq = f_quad[qi]
             wq = _GL_WI_SIM[qi]
             if not np.any(mask_weak):
                 continue
-            w2 = np.abs(self.window_fn(fq, self.f_obs, self.T_obs))**2
+            w_p = np.asarray(self.window_fn( fq, self.f_obs, self.T_obs), dtype=complex)
+            w_m = np.asarray(self.window_fn(-fq, self.f_obs, self.T_obs), dtype=complex)
+            w2  = np.abs(w_p)**2 + np.abs(w_m)**2
             if not np.any(w2 > 0):
                 continue
             dens_q   = _gwad_density(A, fq, self.gwad_model, self.env_params, z_min=0.0)
             sum_A2_q = simpson(dens_q[mask_weak] * A[mask_weak]**3,
                                x=np.log(A[mask_weak]))
-            sigma2_weak_per_mode += wq * half_dlnf * sum_A2_q / (4*np.pi*fq)**2 * w2
+            norm_q   = wq * half_dlnf * sum_A2_q / (4*np.pi*fq)**2
+            sigma2_weak_per_mode += norm_q * w2
+            u = w_p + w_m
+            v = 1j * (w_p - w_m)
+            U = np.concatenate([u.real, u.imag])
+            V = np.concatenate([v.real, v.imag])
+            weak_cov += norm_q * (np.outer(U, U) + np.outer(V, V))
 
         idx_th   = min(np.searchsorted(A_fine, A_th), len(N_gt) - 1)
         N_strong = float(N_gt[idx_th])
@@ -182,6 +205,7 @@ class GlobalResidualsSimulator:
                     strong_cdf=strong_cdf, strong_A_arr=strong_A_arr,
                     C_fs=C_fs,
                     sigma2_weak_per_mode=sigma2_weak_per_mode,
+                    weak_cov=weak_cov,
                     delta_lnf=delta_lnf,
                     gwad_log_A=gwad_log_A, gwad_log_D=gwad_log_D)
 
@@ -304,7 +328,8 @@ class GlobalResidualsSimulator:
         """
         Evaluate dP/d ln|δt_k| via the GWAD integral, using dN/dA from _bin_cache.
 
-        dP/d ln x ≈ ∫ d|R| p(|R|) ∫ d ln f  A* · dN/(dA d ln f)|_{A*=4πfx/(|R||w_k⁺(f)|}
+        dP/d ln x ≈ ∫ d|R| p(|R|) ∫ d ln f ⟨A* · dN/(dA d ln f)⟩_δ,
+        A* = 4πfx / (|R| |e^{iδ} w_k⁺(f) − e^{−iδ} w_k⁻(f)|)
         """
         fk     = self.f_obs[ki]
         x_grid = np.asarray(x_grid, dtype=float)
@@ -333,21 +358,26 @@ class GlobalResidualsSimulator:
             logA = bd['logA'];  logD = bd['logD']
 
             f_pts  = np.linspace(flo, fhi, n_f_pts)
-            w_abs  = np.abs(self.window_fn(f_pts, fk, self.T_obs))  # (N_f,)
+            w_p    = self.window_fn( f_pts, fk, self.T_obs)
+            w_m    = self.window_fn(-f_pts, fk, self.T_obs)
+            w_abs  = np.abs(w_p)                                    # (N_f,)
+            w_beat = _beat_abs(w_p, w_m)                            # (N_f, n_phase)
 
             # Loop over f-points; each iteration works on (N_x, N_R) arrays.
             # np.interp on 250k elements is ~10× faster than interp1d.
             integrand_lnf = np.zeros((N_x, n_f_pts))
-            for fi, (fq, wq) in enumerate(zip(f_pts, w_abs)):
-                if wq <= 0:
-                    continue
-                A_star = (4.0 * np.pi * fq / wq) * x_grid[:, None] / R_samp[None, :]
-                valid  = (A_star >= bd['A_min']) & (A_star <= bd['A_max'])
-                logA_s = np.log(np.where(A_star > 0, A_star, 1.0))
-                logD_v = np.interp(logA_s.ravel(), logA, logD,
-                                   left=logD[0], right=-np.inf)
-                dens   = np.where(valid, np.exp(logD_v.reshape(N_x, N_R)), 0.0)
-                integrand_lnf[:, fi] = np.mean(A_star * dens, axis=1)
+            for fi, fq in enumerate(f_pts):
+                w_list = w_beat[fi] if np.abs(w_m[fi]) > 0 else w_abs[fi:fi + 1]
+                for wq in w_list:
+                    if wq <= 0:
+                        continue
+                    A_star = (4.0 * np.pi * fq / wq) * x_grid[:, None] / R_samp[None, :]
+                    valid  = (A_star >= bd['A_min']) & (A_star <= bd['A_max'])
+                    logA_s = np.log(np.where(A_star > 0, A_star, 1.0))
+                    logD_v = np.interp(logA_s.ravel(), logA, logD,
+                                       left=logD[0], right=-np.inf)
+                    dens   = np.where(valid, np.exp(logD_v.reshape(N_x, N_R)), 0.0)
+                    integrand_lnf[:, fi] += np.mean(A_star * dens, axis=1) / len(w_list)
 
             pdf += np.trapezoid(integrand_lnf, x=np.log(f_pts), axis=1)
 
@@ -356,7 +386,7 @@ class GlobalResidualsSimulator:
     def compute_tail_norm(self, n_pts=40):
         """
         Compute tail normalisation Λ_k deterministically:
-            Λ_k = (1/256π³) Σ_bins ∫_flo^fhi df/f^4 · C(f) · |w_k^+(f)|^3
+            Λ_k = (1/256π³) Σ_bins ∫_flo^fhi df/f^4 · C(f) · ⟨|e^{iδ} w_k⁺ − e^{−iδ} w_k⁻|^3⟩_δ
         Returns (n_modes,) array of Λ_k [s^3].
         """
         tn = np.zeros(self.n_modes)
@@ -367,7 +397,12 @@ class GlobalResidualsSimulator:
             C_f   = s['C_fs'] / np.log(fhi / flo)   # plateau per unit ln-f
             f_pts = np.linspace(flo, fhi, n_pts)
             for ki, fk in enumerate(self.f_obs):
-                w3 = np.abs(self.window_fn(f_pts, fk, self.T_obs))**3
+                w_p = self.window_fn( f_pts, fk, self.T_obs)
+                w_m = self.window_fn(-f_pts, fk, self.T_obs)
+                if np.any(np.abs(w_m) > 0):
+                    w3 = np.mean(_beat_abs(w_p, w_m)**3, axis=-1)
+                else:
+                    w3 = np.abs(w_p)**3
                 tn[ki] += np.trapezoid(C_f / f_pts**4 * w3, f_pts)
         return tn / (256.0 * np.pi**3)
 
@@ -386,10 +421,16 @@ class GlobalResidualsSimulator:
 
         # ── Weak sources ──────────────────────────────────────────────────────
         with _timed('weak', timings):
-            total_sigma2 = sum(s['sigma2_weak_per_mode'] for s in self._bin_cache)
-            sigma_k = np.sqrt(np.maximum(total_sigma2 * R_MEAN_SQ / 2.0, 0.0))
-            res_w = (np.random.standard_normal((n_real, self.n_modes)) +
-                     1j * np.random.standard_normal((n_real, self.n_modes))) * sigma_k[None, :]
+            n   = self.n_modes
+            cov = sum(s['weak_cov'] for s in self._bin_cache) * (R_MEAN_SQ / 2.0)
+            z   = np.concatenate([np.random.standard_normal((n_real, n)),
+                                  np.random.standard_normal((n_real, n))], axis=1)
+            if np.count_nonzero(cov - np.diag(np.diagonal(cov))) == 0:
+                xy = z * np.sqrt(np.maximum(np.diagonal(cov), 0.0))[None, :]
+            else:
+                ev, V = np.linalg.eigh(cov)
+                xy = (z * np.sqrt(np.maximum(ev, 0.0))[None, :]) @ V.T
+            res_w = xy[:, :n] + 1j * xy[:, n:]
 
         # ── Strong sources + tail: parallelised via numba (numpy fallback) ──────
         if NUMBA_AVAILABLE and self.window_name is not None:

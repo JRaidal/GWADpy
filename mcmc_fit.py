@@ -2,8 +2,11 @@
 mcmc_fit.py — fit of the SMBH binary population to PTA free-spectrum posteriors.
 
 Samples the binary fraction pbh and the environmental hardening parameters
-(log10_tref_yr, alpha, beta, gamma) with emcee, using the variance-averaged
-likelihood gwadpy.analysis.compute_sigma0_likelihood.
+(log10_tref_yr, alpha, beta, gamma) with emcee.  The distribution of the
+spectrum comes from a Fourier transform (--method fourier, the default), from
+the joint distribution of the modes with source footprints (--method correlated)
+or from Monte Carlo realisations (--method montecarlo).  --ecc adds the mean
+eccentricity as a parameter.
 
 Usage
 -----
@@ -14,6 +17,10 @@ Usage
     # GW-driven binaries only (one parameter, pbh)
     python mcmc_fit.py --pta-data-dir './30f_fs{hd}_ceffyl' --gw-only \\
         --output chain_gw.npz modelI
+
+    # Footprints and correlations between the modes, with eccentricity
+    python mcmc_fit.py --pta-data-dir './30f_fs{hd}_ceffyl' --method correlated --ecc \\
+        --parallel --output chain_ecc.npz modelI
 
     # Resume from a checkpoint
     python mcmc_fit.py ... --resume chain.npz
@@ -36,11 +43,17 @@ from gwadpy.gwad import _gwad_density
 from gwadpy.windows import WINDOWS
 from gwadpy.simulator import GlobalResidualsSimulator
 from gwadpy.analysis import compute_sigma0_likelihood
+from gwadpy import fourier, correlated
 
 # ── Fixed simulation parameters ───────────────────────────────────────────────
 T_OBS          = 16.0 * YEAR_IN_SEC
 N_MODES        = 14
 LIKE_MODE      = 'tail'   # 'tail' | 'lognormal'; 'delta' is n_strong = 0
+METHOD         = 'fourier'   # 'fourier' | 'correlated' | 'montecarlo'
+FOOTPRINT      = {}          # footprint of a source over the modes, for 'correlated'
+_FS            = {}
+ECC            = False       # sample the mean eccentricity at ECC_F0 as the last parameter
+ECC_F0         = 2e-9
 N_STRONG       = 50
 A_COMMON       = np.logspace(-27, -9, 206)
 SOURCE_F_EDGES = np.linspace(1e-10, 100e-9, 104)
@@ -54,6 +67,7 @@ _PRIOR = {
     'alpha':          (-2, 2),
     'beta':           (-2, 2),
     'gamma':          (-1,  1),
+    'ecc':            (0.0, 0.95),
 }
 
 
@@ -89,16 +103,20 @@ def _run_pbh_scan(args, base_model):
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
 
-    sim = GlobalResidualsSimulator(
-        gwad_model     = base_model,
-        env_params     = {},
-        T_obs          = T_OBS,
-        n_modes        = N_MODES,
-        source_f_edges = SOURCE_F_EDGES,
-        A_common       = A_COMMON,
-        window_fn      = WINDOW,
-    )
-    sim.precompute_bin_stats(n_strong=N_STRONG)
+    like = 'delta' if N_STRONG == 0 else LIKE_MODE
+    if METHOD == 'fourier':
+        lnx, nu = fourier.source_measure(base_model, {}, T_OBS, N_MODES)
+    else:
+        sim = GlobalResidualsSimulator(
+            gwad_model     = base_model,
+            env_params     = {},
+            T_obs          = T_OBS,
+            n_modes        = N_MODES,
+            source_f_edges = SOURCE_F_EDGES,
+            A_common       = A_COMMON,
+            window_fn      = WINDOW,
+        )
+        sim.precompute_bin_stats(n_strong=N_STRONG)
 
     pbh_grid = np.geomspace(args.pbh_min, args.pbh_max, args.n_pbh)
     lnL      = np.zeros(len(pbh_grid))
@@ -108,10 +126,13 @@ def _run_pbh_scan(args, base_model):
     print(f"\nScanning p_BH over {args.n_pbh} points "
           f"[{args.pbh_min:.3f}, {args.pbh_max:.3f}]  ({rate_tag}, GW-only) ...")
     for i, pbh in enumerate(pbh_grid):
-        _, lnL[i] = compute_sigma0_likelihood(
-            sim, args.n_real, args.pta_data_dir,
-            pbh_scale=pbh, rng=rng,
-        )
+        if METHOD == 'fourier':
+            _, lnL[i] = fourier.likelihood(lnx, nu, pbh, args.pta_data_dir, T_OBS, mode=like)
+        else:
+            _, lnL[i] = compute_sigma0_likelihood(
+                sim, args.n_real, args.pta_data_dir,
+                pbh_scale=pbh, rng=rng, mode=LIKE_MODE,
+            )
         print(f"  p_BH = {pbh:.4f}  →  ln L = {lnL[i]:.3f}")
 
     ibest    = int(np.argmax(lnL))
@@ -167,42 +188,58 @@ def _run_pbh_scan(args, base_model):
 
 def log_prob(theta, base_model, pta_data_dir, n_real,
              fixed_gamma=None, gw_only=False, fixed_sim=None):
+    theta = list(theta)
+    ecc = 0.0
+    if ECC:
+        ecc = theta.pop()
+        lo, hi = _PRIOR['ecc']
+        if not (lo < ecc < hi):
+            return -np.inf
     if gw_only:
         pbh,  = theta
         log10_tref_yr, alpha, beta, gamma = 0.0, 0.0, 0.0, 0.0
-        lo, hi = _PRIOR['pbh']
-        if not (lo < pbh < hi):
-            return -np.inf
+        active_keys = ['pbh']
     elif fixed_gamma is not None:
         pbh, log10_tref_yr, alpha, beta = theta
         gamma = fixed_gamma
         active_keys = ['pbh', 'log10_tref_yr', 'alpha', 'beta']
-        for val, key in zip(theta, active_keys):
-            lo, hi = _PRIOR[key]
-            if not (lo < val < hi):
-                return -np.inf
     else:
         pbh, log10_tref_yr, alpha, beta, gamma = theta
-        for val, key in zip(theta, _PRIOR.keys()):
-            lo, hi = _PRIOR[key]
-            if not (lo < val < hi):
-                return -np.inf
-
-    # Fresh rng per call — required for correctness when using multiprocessing
-    rng = np.random.default_rng()
+        active_keys = ['pbh', 'log10_tref_yr', 'alpha', 'beta', 'gamma']
+    for val, key in zip(theta, active_keys):
+        lo, hi = _PRIOR[key]
+        if not (lo < val < hi):
+            return -np.inf
 
     try:
-        if fixed_sim is not None:
-            # Env params are fixed — reuse the prebuilt simulator (pbh is a
-            # linear scale only, it does not affect the bin statistics).
-            sim = fixed_sim
+        t_ref_yr = 10.0**log10_tref_yr if log10_tref_yr != 0.0 else 0.0
+        if METHOD == 'correlated':
+            env = {'t_ref_yr': t_ref_yr, 'alpha': alpha, 'beta': beta, 'gamma': gamma}
+            if ECC:
+                env.update(ecc_mean=ecc, ecc_f0=ECC_F0)
+            if pta_data_dir not in _FS:
+                _FS[pta_data_dir] = correlated.free_spectrum(pta_data_dir, N_MODES, T_OBS)
+            build = correlated.eccentric_measure if ECC else correlated.leaky_measure
+            meas  = build(base_model, env, T_OBS, N_MODES, **FOOTPRINT)
+            log_L = sum(correlated.joint_lnL(meas, pbh, *_FS[pta_data_dir]))
+        elif METHOD == 'fourier':
+            if fixed_sim is not None:
+                lnx, nu = fixed_sim
+            else:
+                env = {'t_ref_yr': t_ref_yr, 'alpha': alpha, 'beta': beta, 'gamma': gamma}
+                if ECC:
+                    env.update(ecc_mean=ecc, ecc_f0=ECC_F0)
+                lnx, nu = fourier.source_measure(base_model, env, T_OBS, N_MODES)
+            _, log_L = fourier.likelihood(lnx, nu, pbh, pta_data_dir, T_OBS,
+                                          mode='delta' if N_STRONG == 0 else LIKE_MODE)
         else:
-            t_ref_yr = 10.0**log10_tref_yr if log10_tref_yr != 0.0 else 0.0
-            sim = _get_sim(base_model, t_ref_yr, alpha, beta=beta, gamma=gamma)
-        _, log_L = compute_sigma0_likelihood(
-            sim, n_real, pta_data_dir,
-            pbh_scale=pbh, rng=rng, mode=LIKE_MODE,
-        )
+            rng = np.random.default_rng()
+            sim = (fixed_sim if fixed_sim is not None else
+                   _get_sim(base_model, t_ref_yr, alpha, beta=beta, gamma=gamma))
+            _, log_L = compute_sigma0_likelihood(
+                sim, n_real, pta_data_dir,
+                pbh_scale=pbh, rng=rng, mode=LIKE_MODE,
+            )
     except Exception as exc:
         warnings.warn(f"log_likelihood failed for theta={theta}: {exc}")
         return -np.inf
@@ -212,18 +249,28 @@ def log_prob(theta, base_model, pta_data_dir, n_real,
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-def _init_worker(n_strong, like_mode='tail'):
+def _init_worker(n_strong, like_mode='tail', method='fourier', ecc=False, ecc_f0=2e-9, footprint=None):
     """Propagate N_STRONG into a Pool worker.
     """
-    global N_STRONG, LIKE_MODE
+    global N_STRONG, LIKE_MODE, METHOD, ECC, ECC_F0, FOOTPRINT
     N_STRONG  = n_strong
     LIKE_MODE = like_mode
+    METHOD    = method
+    ECC, ECC_F0 = ecc, ecc_f0
+    FOOTPRINT = footprint or {}
 
 
 def main():
     args = build_parser().parse_args()
 
-    global N_STRONG, LIKE_MODE
+    global N_STRONG, LIKE_MODE, METHOD, ECC, ECC_F0, FOOTPRINT
+    METHOD = args.method
+    ECC, ECC_F0 = args.ecc, args.ecc_f0
+    if ECC and METHOD == 'montecarlo':
+        raise SystemExit('--ecc requires --method fourier or correlated')
+    FOOTPRINT = {'window': args.footprint}
+    if args.footprint == 'whitened' and args.noise_mode > 0:
+        FOOTPRINT['f_noise'] = args.noise_mode / T_OBS
     like = 'delta' if args.gaussian else args.likelihood
     LIKE_MODE = 'tail' if like == 'delta' else like
     N_STRONG  = 0 if like == 'delta' else args.n_strong
@@ -262,6 +309,8 @@ def main():
         ndim = 4
     else:
         ndim = 5
+    if ECC:
+        ndim += 1
 
     # ── Initial positions ─────────────────────────────────────────────────────
     prior_chain = None
@@ -294,7 +343,10 @@ def main():
             active_keys = ['pbh', 'log10_tref_yr', 'alpha', 'beta']
         else:
             p0_list   = [args.pbh0, args.log10_tref0, args.alpha0, args.beta0, args.gamma0]
-            active_keys = list(_PRIOR.keys())
+            active_keys = ['pbh', 'log10_tref_yr', 'alpha', 'beta', 'gamma']
+        if ECC:
+            p0_list.append(args.ecc0)
+            active_keys.append('ecc')
         p0  = np.array(p0_list)
         pos = p0 + 1e-3 * rng.standard_normal((args.nwalkers, ndim))
         for d, key in enumerate(active_keys):
@@ -302,9 +354,10 @@ def main():
             pos[:, d] = np.clip(pos[:, d], lo + 0.01, hi - 0.01)
 
     # ── Pre-build simulator when env params are fixed ─────────────────────────
-    if gw_only:
+    if gw_only and not ECC:
         print("GW-only mode: precomputing bin stats once (pbh enters only as a scale) ...")
-        fixed_sim = _get_sim(base_model, 0.0, 0.0)
+        fixed_sim = (fourier.source_measure(base_model, {}, T_OBS, N_MODES)
+                     if METHOD == 'fourier' else _get_sim(base_model, 0.0, 0.0))
         print("  Done.\n")
     else:
         fixed_sim = None
@@ -315,7 +368,7 @@ def main():
     if args.parallel:
         from multiprocessing import Pool
         pool = Pool(initializer=_init_worker,
-                    initargs=(N_STRONG, LIKE_MODE))
+                    initargs=(N_STRONG, LIKE_MODE, METHOD, ECC, ECC_F0, FOOTPRINT))
         print(f"Parallel mode: {pool._processes} worker processes\n")
     else:
         pool = None
@@ -354,9 +407,10 @@ def main():
                      # a wrong walker count silently yields nonsense.
                      nwalkers    = np.array(args.nwalkers),
                      param_names = np.array(
-                         ['pbh'] if gw_only else
-                         (['pbh', 'log10_tref_yr', 'alpha', 'beta'] if fixed_gamma is not None else
-                          ['pbh', 'log10_tref_yr', 'alpha', 'beta', 'gamma'])))
+                         (['pbh'] if gw_only else
+                          (['pbh', 'log10_tref_yr', 'alpha', 'beta'] if fixed_gamma is not None else
+                           ['pbh', 'log10_tref_yr', 'alpha', 'beta', 'gamma']))
+                         + (['ecc'] if ECC else [])))
             print(f"  Checkpoint at step {i+1} → {out}")
 
     if pool is not None:
@@ -372,7 +426,8 @@ def _print_summary(chain):
     lookup = {1: ['pbh'],
               4: ['pbh', 'log10_tref_yr', 'alpha', 'beta'],
               5: ['pbh', 'log10_tref_yr', 'alpha', 'beta', 'gamma']}
-    names = lookup.get(chain.shape[1], [f'p{i}' for i in range(chain.shape[1])])
+    n = chain.shape[1] - (1 if ECC else 0)
+    names = lookup.get(n, [f'p{i}' for i in range(n)]) + (['ecc'] if ECC else [])
     print("\nPosterior summary (median  [16th, 84th]):")
     for i, name in enumerate(names):
         med = np.median(chain[:, i])
@@ -429,6 +484,24 @@ def build_parser():
                    help='Fix gamma = --gamma0 and do not sample it')
     p.add_argument('--n-strong',     type=int, default=N_STRONG,
                    help='Expected strong sources per source frequency bin')
+    p.add_argument('--method',       choices=['fourier', 'correlated', 'montecarlo'], default='fourier',
+                   help="How the distribution of the spectrum is obtained: 'fourier' "
+                        "from its characteristic function with independent modes, "
+                        "'correlated' the same with every source spread over the modes "
+                        "by --footprint, 'montecarlo' by sampling realisations (uses "
+                        "--n-real and --n-strong)")
+    p.add_argument('--footprint',    choices=['whitened', 'tophat'], default='whitened',
+                   help="With --method correlated: share of a source in every mode")
+    p.add_argument('--noise-mode',   type=float, default=5.0,
+                   help="With --footprint whitened: mode above which white noise "
+                        "dominates the spectrum that weights the data (0 for none)")
+    p.add_argument('--ecc',          action='store_true',
+                   help='Also sample the mean eccentricity at --ecc-f0')
+    p.add_argument('--ecc0',         type=float, default=0.5,
+                   help='Initial mean eccentricity')
+    p.add_argument('--ecc-f0',       type=float, default=2e-9,
+                   help='Rest-frame orbital frequency [Hz] at which the eccentricity '
+                        'distribution is specified')
     p.add_argument('--likelihood',   choices=['tail', 'lognormal', 'delta'],
                    default='tail',
                    help="Shape of dP/dOmega_GW: 'tail' full distribution, "

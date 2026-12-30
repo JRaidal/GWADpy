@@ -19,12 +19,12 @@ _dc_interp = interp1d(_z_grid, _dc_vals, kind='cubic', fill_value='extrapolate')
 
 
 def DLz(z):
-    """Luminosity distance [Mpc]."""
+    """Luminosity distance [kpc]."""
     return (1 + z) * _dc_interp(z) * 1000.0
 
 
 def DVc(z):
-    """Comoving volume element dV_c/dz [Mpc^3]."""
+    """Comoving volume element dV_c/dz [kpc^3]."""
     dz   = 1e-4
     dcdz = (_dc_interp(z + dz) - _dc_interp(z - dz)) / (2 * dz)
     return 4 * np.pi * (_dc_interp(z) * 1000)**2 * (dcdz * 1000)

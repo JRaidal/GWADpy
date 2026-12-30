@@ -68,6 +68,22 @@ def _fmt_N(x):
     return f'{x:.{min(d, 4)}f}'
 
 
+def _powerlaw_integral(x, y):
+    """Integral of y dx for y a power law of x between neighbouring points."""
+    x = np.asarray(x, dtype=float); y = np.asarray(y, dtype=float)
+    out = 0.0
+    for x1, x2, y1, y2 in zip(x[:-1], x[1:], y[:-1], y[1:]):
+        if y1 <= 0 or y2 <= 0:
+            out += 0.5 * (y1 + y2) * (x2 - x1)
+            continue
+        s = np.log(y2 / y1) / np.log(x2 / x1)
+        if abs(s + 1.0) < 1e-8:
+            out += x1 * y1 * np.log(x2 / x1)
+        else:
+            out += (x2 * y2 - x1 * y1) / (s + 1.0)
+    return out
+
+
 def _N_above(A_min, f_min, base_model, pbh, env_params,
              f_max_factor=_F_MAX_FACTOR, n_A=_N_A, n_f=_N_F,
              f_band_hz=None):
@@ -81,14 +97,13 @@ def _N_above(A_min, f_min, base_model, pbh, env_params,
         f_lo = max(f_min - 0.5 * f_band_hz, 0.05 * f_min)
         f_hi = f_min + 0.5 * f_band_hz
     f_grid   = np.logspace(np.log10(f_lo), np.log10(f_hi), n_f)
-    lnf_grid = np.log(f_grid)
 
     N_per_lnf = np.zeros(n_f)
     for i, f in enumerate(f_grid):
         dens = _gwad_density(A_grid, f, base_model, env_params)  # (n_A,)
-        N_per_lnf[i] = np.trapezoid(dens, A_grid)                   # integral dN/dA dA
+        N_per_lnf[i] = _powerlaw_integral(A_grid, dens)             # integral dN/dA dA
 
-    return np.trapezoid(N_per_lnf, lnf_grid) * pbh                  # integral ... d ln f
+    return _powerlaw_integral(f_grid, N_per_lnf / f_grid) * pbh     # integral ... d ln f
 
 
 # ── Chain loading helper ──────────────────────────────────────────────────────
